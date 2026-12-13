@@ -24,6 +24,9 @@
   CLAWBOT_OPENCLAW_TARGET      openclaw message send 的 --target（微信用户 openId）
   CLAWBOT_WECOM_WEBHOOK_URL    企微群机器人 webhook（wecom-webhook 模式必需）
   CLAWBOT_INCLUDE_SELF_EVENTS  1|0，是否推送「我自己的操作」事件流（默认 1）
+  CLAWBOT_AI_SUMMARY           1|0，总结消息里是否附 AI 摘要（默认 1）
+  CLAWBOT_SUMMARY_MODEL        摘要模型（默认 glm-4-flash-250414）
+  ZHIPU_API_KEY                智谱 Key（AI 摘要用；缺省时自动退回纯统计）
   CLAWBOT_STATE_FILE           状态文件路径（默认 <脚本目录>/data/gh_notify_state.json）
 """
 
@@ -266,8 +269,8 @@ def format_stream(emoji, name, items):
     return head + "\n────────────────\n" + "\n────────────────\n".join(body)
 
 
-def format_summary(notif_threads, self_events):
-    """本轮总结：数量、仓库、类型分布。最后一条推送。"""
+def format_summary(notif_threads, self_events, ai_text=None):
+    """本轮总结：数量、仓库、类型分布；有 AI 摘要时追加在尾部。最后一条推送。"""
     now = datetime.now(timezone(timedelta(hours=8)))
     repos = []
     for t in notif_threads:
@@ -294,9 +297,81 @@ def format_summary(notif_threads, self_events):
             z = EVENT_ZH.get(e.get("type"), "其他")
             cnt[z] = cnt.get(z, 0) + 1
         lines.append("我的操作：" + "、".join(f"{k} ×{v}" for k, v in cnt.items()))
+    if ai_text:
+        lines.append("────────────────")
+        lines.append("🧠 AI 摘要")
+        lines.append(ai_text.strip())
     lines.append("数据源：GitHub Notifications / Events API")
     lines.append("下次轮询：约 5 分钟后")
     return "\n".join(lines)
+
+
+# ---------- AI 摘要（智谱 GLM，OpenAI 兼容接口） ----------
+
+SUMMARY_SYSTEM_PROMPT = (
+    "你是用户的 GitHub 动态助理。根据本轮 JSON 行数据，用简体中文写 2–4 行摘要："
+    "①先列需要用户关注/动手的事项，每行以「- 需处理：」开头（被 @、Review 请求、CI 失败、"
+    "新 issue/PR、安全告警、有人回复了你）；"
+    "②再用一行以「- 我的操作：」概括用户自己的动作；"
+    "③若没有任何需处理事项，只写一行「- 无需要处理的事项」，不要另外罗列其他内容。"
+    "规则：以「[我]」开头的行是用户已经完成的操作，绝不是需处理事项；只有「[他人]」行才可能产生"
+    "需处理事项；输入里没有「[他人]」行时不要输出需处理项。"
+    "只依据给定内容，仓库、编号、标题照抄原文，不推断、不编造；不用客套；总长不超过 200 字。"
+)
+
+
+def _event_line(t, detail):
+    repo = (t.get("repository") or {}).get("full_name", "?")
+    subj = t.get("subject") or {}
+    stype = TYPE_ZH.get(subj.get("type"), subj.get("type") or "?")
+    reason = REASON_ZH.get(t.get("reason"), t.get("reason") or "")
+    title = (subj.get("title") or "").strip()[:80]
+    extra = ""
+    if detail:
+        extra = f"；最新 {detail['author']}: {detail['body'][:60]}"
+    return f"[他人] {repo} | {stype} | {reason} | {title}{extra}"
+
+
+def _self_line(e):
+    repo = (e.get("repo") or {}).get("name", "?")
+    type_zh = EVENT_ZH.get(e.get("type"), e.get("type") or "?")
+    summary, body, _ = summarize_event(e)
+    tail = f"；{body[:50]}" if body else ""
+    return f"[我] {repo} | {type_zh} | {summary}{tail}"
+
+
+def ai_summary(notif_pairs, self_events, cfg):
+    """调智谱 GLM 生成摘要；任何失败返回 None（调用方退回纯统计）。"""
+    key = cfg.get("zhipu_key") or ""
+    if not key:
+        return None
+    lines = [_event_line(t, d) for t, d in notif_pairs]
+    lines += [_self_line(e) for e in self_events]
+    if not lines:
+        return None
+    payload = {
+        "model": cfg["summary_model"],
+        "messages": [
+            {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n".join(lines[:20])},
+        ],
+        "temperature": 0.3,
+        "max_tokens": 400,
+    }
+    req = urllib.request.Request(
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        data=json.dumps(payload, ensure_ascii=False).encode(),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.load(resp)
+        text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        return text.strip() or None
+    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError,
+            TimeoutError, KeyError, IndexError) as e:
+        print(f"[warn] AI 摘要失败，退回纯统计: {e}", file=sys.stderr)
+        return None
 
 
 # ---------- 推送 ----------
@@ -444,23 +519,29 @@ def run_once(args, cfg):
         return
 
     notif_items = []
+    notif_pairs = []
     for t in fresh:
         detail = enrich(t, token)
         notif_items.append(format_item(len(notif_items) + 1, t, detail))
+        notif_pairs.append((t, detail))
         threads_seen[str(t.get("id"))] = {"updated_at": t.get("updated_at") or ""}
 
     self_items = []
-    for e in reversed(fresh_self):  # 事件流按时间倒序，翻转成先旧后新
+    self_events_ordered = list(reversed(fresh_self))  # 事件流按时间倒序，翻转成先旧后新
+    for e in self_events_ordered:
         self_items.append(format_self_item(len(self_items) + 1, e))
         events_seen[str(e.get("id"))] = {"created_at": e.get("created_at") or ""}
 
-    # 每个信息流单独一条消息，最后一条为本轮总结；整轮最多 3 条，符合微信下发限制
+    # 每个信息流单独一条消息，最后一条为本轮总结（统计 + AI 摘要）；整轮最多 3 条
     msgs = []
     if notif_items:
         msgs.append(format_stream("📌", "GitHub 通知", notif_items))
     if self_items:
         msgs.append(format_stream("🪞", "我的 GitHub 操作", self_items))
-    msgs.append(format_summary(fresh, list(reversed(fresh_self))))
+    ai_text = None
+    if cfg["ai_summary"] and (fresh or self_events_ordered):
+        ai_text = ai_summary(notif_pairs, self_events_ordered, cfg)
+    msgs.append(format_summary(fresh, self_events_ordered, ai_text))
 
     if args.dry_run:
         print("\n\n".join(msgs))
@@ -501,6 +582,10 @@ def main():
         "wecom_url": os.environ.get("CLAWBOT_WECOM_WEBHOOK_URL", ""),
         "include_self": os.environ.get("CLAWBOT_INCLUDE_SELF_EVENTS", "1").lower()
         not in ("0", "false", "no", "off"),
+        "ai_summary": os.environ.get("CLAWBOT_AI_SUMMARY", "1").lower()
+        not in ("0", "false", "no", "off"),
+        "summary_model": os.environ.get("CLAWBOT_SUMMARY_MODEL", "glm-4-flash-250414"),
+        "zhipu_key": os.environ.get("ZHIPU_API_KEY", ""),
         "state_file": os.environ.get("CLAWBOT_STATE_FILE",
                                      os.path.join(SCRIPT_DIR, "data", "gh_notify_state.json")),
     }
