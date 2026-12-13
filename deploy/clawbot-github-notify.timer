@@ -1,0 +1,10 @@
+[Unit]
+Description=每 5 分钟轮询 GitHub 通知
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

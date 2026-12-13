@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 运行时状态（通知去重水位、事件登记）
+data/
+*.state.json
+
+# 真实环境变量（模板 env/*.example 要提交）
+.env
+*.env
+!env/*.env.example

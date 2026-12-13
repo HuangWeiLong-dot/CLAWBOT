@@ -1,0 +1,14 @@
+[Unit]
+Description=ClawBot GitHub 通知轮询（拉取 GitHub 通知并推送微信）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+# 密钥与通道配置在 env 文件里，不进仓库
+EnvironmentFile=/srv/stacks/clawbot/env/clawbot.env
+ExecStart=/usr/bin/python3 /srv/stacks/clawbot/app/gh_notify.py
+# openclaw CLI 由 npm -g 装在 /usr/bin
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Nice=10
